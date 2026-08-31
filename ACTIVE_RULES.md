@@ -11,22 +11,26 @@
 - [x] rules/islamic-finance.md
 - [x] rules/pep8.md
 - [x] rules/security-basic.md
+- [x] rules/clean-architecture.md
 
 `islamic-finance.md` — доменный файл EBES, добавлен поверх шаблона Forge.
 Он приоритетнее остальных: `pep8` и `clean-architecture` про то, как код выглядит,
 `islamic-finance` — про то, считает ли он верную вещь.
 
-`pep8` и `security-basic` — рекомендация `STAGES.md` для стадии Bootstrap.
+`pep8` и `security-basic` — рекомендация `STAGES.md`, включены с самого начала.
+
+`clean-architecture.md` включён при переходе на стадию MVP вместе с появлением
+`ARCHITECTURE.md`: там же задано соответствие обобщённых слоёв правила
+(Domain / Application / Infrastructure / Presentation) пакетам этого проекта —
+без него правила CA-01…CA-05 неприменимы.
+
+**Внимание:** CA-04 (роуты без бизнес-логики) помечен маркером `[?]`. Пока `api/`
+пуст, он ни на что не влияет; при написании первого роута его нужно вынести
+на обсуждение, а не применять или игнорировать молча.
 
 ## Доступно, но выключено
 
-- [ ] rules/clean-architecture.md
 - [ ] rules/solid.md
-
-`clean-architecture.md` — кандидат на включение при переходе Bootstrap → MVP:
-в `ebes/` уже 8 пакетов и заявлено направление зависимостей (`core/` не знает об
-`api/`, `dashboard/` и источниках данных), так что слоям есть за чем следить.
-Пока рабочего кода нет, следить не за чем.
 
 `solid.md` — по `STAGES.md` включается на стадии Stabilization, если проект уходит
 в долгую поддержку.
