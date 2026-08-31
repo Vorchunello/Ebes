@@ -20,14 +20,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from enum import Enum
-from typing import Union
 
-Money = Union[Decimal, int, str]
-
-ZERO = Decimal(0)
-ONE = Decimal(1)
+from core.risk_sharing import ONE, ZERO, Money, to_decimal
 
 
 class NisabMetal(str, Enum):
@@ -35,32 +31,6 @@ class NisabMetal(str, Enum):
 
     GOLD = "gold"
     SILVER = "silver"
-
-
-def _to_decimal(value: Money, field: str) -> Decimal:
-    """Привести денежную величину к Decimal, отвергая float и мусор."""
-    if isinstance(value, bool):
-        raise TypeError(f"{field}: bool недопустим как денежная величина")
-    if isinstance(value, float):
-        raise TypeError(
-            f"{field}: float недопустим для денежных величин — накапливает ошибку "
-            f"округления. Передай Decimal, int или str: Decimal('1000.50')"
-        )
-    if isinstance(value, Decimal):
-        decimal_value = value
-    elif isinstance(value, (int, str)):
-        try:
-            decimal_value = Decimal(value)
-        except InvalidOperation as exc:
-            raise ValueError(f"{field}: не удалось разобрать как число: {value!r}") from exc
-    else:
-        raise TypeError(
-            f"{field}: ожидается Decimal, int или str, получено {type(value).__name__}"
-        )
-
-    if not decimal_value.is_finite():
-        raise ValueError(f"{field}: величина должна быть конечной, получено {value!r}")
-    return decimal_value
 
 
 @dataclass(frozen=True)
@@ -100,11 +70,11 @@ class ZakatRuleset:
         if not isinstance(self.nisab_metal, NisabMetal):
             raise TypeError("nisab_metal: ожидается NisabMetal")
 
-        grams = _to_decimal(self.nisab_grams, "nisab_grams")
+        grams = to_decimal(self.nisab_grams, "nisab_grams")
         if grams <= ZERO:
             raise ValueError(f"nisab_grams: должно быть больше нуля, получено {grams}")
 
-        rate = _to_decimal(self.rate, "rate")
+        rate = to_decimal(self.rate, "rate")
         if not ZERO < rate <= ONE:
             raise ValueError(f"rate: ставка должна быть в диапазоне (0, 1], получено {rate}")
 
@@ -155,7 +125,7 @@ def nisab_threshold(ruleset: ZakatRuleset, metal_price_per_gram: Money) -> Decim
     Порог не константа: он привязан к цене золота или серебра и меняется вместе с ней
     (правило FIN-09). Цену передаёт вызывающий — модуль ядра в сеть не ходит.
     """
-    price = _to_decimal(metal_price_per_gram, "metal_price_per_gram")
+    price = to_decimal(metal_price_per_gram, "metal_price_per_gram")
     if price <= ZERO:
         raise ValueError(f"metal_price_per_gram: цена должна быть больше нуля, получено {price}")
     return ruleset.nisab_grams * price
@@ -190,11 +160,11 @@ def assess_zakat(
         TypeError: денежная величина передана как float либо ruleset не передан
         ValueError: отрицательное имущество, отрицательные долги, неположительная цена
     """
-    assets = _to_decimal(gross_assets, "gross_assets")
+    assets = to_decimal(gross_assets, "gross_assets")
     if assets < ZERO:
         raise ValueError(f"gross_assets: имущество не может быть отрицательным: {assets}")
 
-    debt_amount = _to_decimal(debts, "debts")
+    debt_amount = to_decimal(debts, "debts")
     if debt_amount < ZERO:
         raise ValueError(f"debts: долг не может быть отрицательным: {debt_amount}")
 
