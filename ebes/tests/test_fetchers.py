@@ -1,5 +1,5 @@
 """
-Тесты фетчеров: базового (T007) и цены металла (T010).
+Тесты фетчеров: базового (T007), цены металла (T010) и World Bank (T008, T050).
 
 Сети здесь нет ни в одном тесте. Транспорт и пауза подставляются заглушками,
 поэтому повторы проверяются мгновенно и детерминированно, а разбор ответа —
@@ -8,8 +8,8 @@
 Отдельно проверяется, что ключ API не попадает ни в ключ кэша, ни в текст
 ошибки: утечка секрета в лог или в базу — это SEC-05.
 
-Фетчеры World Bank (T008) и Alpha Vantage (T009) ещё не написаны — их тесты
-появятся здесь же и закроют остаток T032.
+Фетчер Alpha Vantage (T009) ещё не написан — он ждёт T052, пока не назван
+калибруемый им параметр. Его тесты появятся здесь же и закроют остаток T032.
 """
 
 import json
@@ -39,7 +39,7 @@ from data.fetchers.gold_api import (
     check_price_direction,
     per_gram,
 )
-from data.fetchers.world_bank import Indicator, WorldBankFetcher
+from data.fetchers.world_bank import Indicator, Unit, WorldBankFetcher
 
 
 class FakeTransport:
@@ -899,3 +899,113 @@ def test_indicators_cover_what_the_project_needs():
     assert Indicator.GDP_CURRENT_USD.value == "NY.GDP.MKTP.CD"
     assert Indicator.POPULATION.value == "SP.POP.TOTL"
     assert Indicator.GINI_INDEX.value == "SI.POV.GINI"
+
+
+# ---------------------------------------------------------------------------
+# Инфляция, ставки, торговля (T050)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "indicator, code",
+    [
+        (Indicator.INFLATION_CPI, "FP.CPI.TOTL.ZG"),
+        (Indicator.LENDING_RATE, "FR.INR.LEND"),
+        (Indicator.REAL_INTEREST_RATE, "FR.INR.RINR"),
+        (Indicator.TRADE_PERCENT_OF_GDP, "NE.TRD.GNFS.ZS"),
+    ],
+)
+def test_new_indicators_carry_their_api_codes(indicator, code):
+    assert indicator.value == code
+
+
+def test_interest_rates_are_available_for_the_debt_baseline():
+    """
+    Ставки нужны симулятору беспроцентной модели именно для сравнения.
+
+    Без долговой базовой линии утверждение «Джини получился такой-то» не с чем
+    сопоставить (CALIBRATION.md, раздел 6).
+    """
+    fetcher = wb_fetcher(wb_payload([wb_row(2023, "17.5")]))
+    series = fetcher.fetch_series(country="KZ", indicator=Indicator.LENDING_RATE)
+    assert series.latest().value == Decimal("17.5")
+    assert series.indicator is Indicator.LENDING_RATE
+
+
+def test_indicator_url_uses_the_new_codes():
+    fetcher = wb_fetcher(wb_payload([]))
+    fetcher.fetch_series(country="KZ", indicator=Indicator.INFLATION_CPI)
+    assert fetcher.transport.calls[0]["url"].endswith("/indicator/FP.CPI.TOTL.ZG")
+
+
+# ---------------------------------------------------------------------------
+# Единицы измерения
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "indicator, unit",
+    [
+        (Indicator.GDP_CURRENT_USD, Unit.MONEY_USD),
+        (Indicator.GDP_PER_CAPITA_USD, Unit.MONEY_USD),
+        (Indicator.POPULATION, Unit.COUNT),
+        (Indicator.GINI_INDEX, Unit.INDEX),
+        (Indicator.INFLATION_CPI, Unit.PERCENT),
+        (Indicator.LENDING_RATE, Unit.PERCENT),
+        (Indicator.REAL_INTEREST_RATE, Unit.PERCENT),
+        (Indicator.TRADE_PERCENT_OF_GDP, Unit.PERCENT),
+    ],
+)
+def test_each_indicator_declares_its_unit(indicator, unit):
+    """
+    Доллары, проценты и люди приходят одинаковыми Decimal.
+
+    Без метки единицы ничто не мешает сложить инфляцию с ВВП или усреднить
+    население с коэффициентом Джини.
+    """
+    assert indicator.unit is unit
+
+
+def test_every_indicator_has_a_unit():
+    """Новый показатель без единицы не должен проскочить незамеченным."""
+    for indicator in Indicator:
+        assert isinstance(indicator.unit, Unit)
+
+
+def test_money_and_percent_are_distinguishable():
+    assert Indicator.GDP_CURRENT_USD.unit is not Indicator.INFLATION_CPI.unit
+
+
+# ---------------------------------------------------------------------------
+# Отрицательные величины — норма
+# ---------------------------------------------------------------------------
+
+
+def test_deflation_is_not_rejected():
+    """Отрицательная инфляция — это дефляция, а не порча данных."""
+    fetcher = wb_fetcher(wb_payload([wb_row(2020, "-1.25")]))
+    series = fetcher.fetch_series(country="KZ", indicator=Indicator.INFLATION_CPI)
+    assert series.latest().value == Decimal("-1.25")
+
+
+def test_negative_real_rate_is_not_rejected():
+    """
+    Отрицательная реальная ставка встречается регулярно.
+
+    Проверка «величина должна быть положительной» отвергала бы верные
+    наблюдения, поэтому её здесь нет и быть не должно.
+    """
+    fetcher = wb_fetcher(wb_payload([wb_row(2022, "-8.4")]))
+    series = fetcher.fetch_series(country="KZ", indicator=Indicator.REAL_INTEREST_RATE)
+    assert series.latest().value == Decimal("-8.4")
+
+
+def test_zero_is_a_value_not_a_gap():
+    """Ноль — это наблюдение, а `None` — его отсутствие. Путать нельзя."""
+    fetcher = wb_fetcher(wb_payload([wb_row(2021, 0), wb_row(2022, None)]))
+    series = fetcher.fetch_series(country="KZ", indicator=Indicator.INFLATION_CPI)
+
+    assert series.value_for(2021) == Decimal("0")
+    assert series.value_for(2022) is None
+    assert series.missing_years() == (2022,)
+    assert [item.year for item in series.observed()] == [2021]

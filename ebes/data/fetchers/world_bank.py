@@ -23,6 +23,18 @@ World Bank отдаёт данные без регистрации, поэтом
    успешный ответ, внутри которого лежит объект `message`. Проверка статуса
    в `base.py` такое не ловит, поэтому разбор смотрит на содержимое
 
+Величины бывают отрицательными
+------------------------------
+Дефляция и отрицательная реальная ставка — обычные явления, а не признак порчи
+данных. Никакой проверки «величина должна быть положительной» здесь нет и быть
+не должно: она отвергала бы верные наблюдения.
+
+Единицы измерения
+-----------------
+Доллары, проценты и число людей приходят одинаковыми `Decimal`. Чтобы их нельзя
+было сложить по недосмотру, у каждого показателя есть `unit` — слой сценариев
+обязан на него смотреть, прежде чем агрегировать.
+
 Постраничная выдача
 -------------------
 По умолчанию API отдаёт 50 записей на страницу и молча обрывает остальное. Ряд
@@ -51,13 +63,70 @@ DEFAULT_PER_PAGE = 1000
 DEFAULT_MAX_PAGES = 20
 
 
-class Indicator(str, Enum):
-    """Показатели World Bank, которые нужны проекту."""
+class Unit(str, Enum):
+    """
+    В чём измерен показатель.
 
+    Единица нужна не для красоты: доллары, проценты и число людей приходят
+    одинаковыми `Decimal`, и без метки ничто не мешает сложить инфляцию с ВВП
+    или усреднить население с коэффициентом Джини. Слой сценариев обязан
+    смотреть на `Indicator.unit` прежде, чем что-либо агрегировать.
+    """
+
+    MONEY_USD = "money_usd"
+    COUNT = "count"
+    PERCENT = "percent"
+    INDEX = "index"
+
+
+class Indicator(str, Enum):
+    """
+    Показатели World Bank, которые нужны проекту.
+
+    Значение элемента — код показателя в API. Единицу измерения даёт `unit`.
+    """
+
+    # Выпуск и население
     GDP_CURRENT_USD = "NY.GDP.MKTP.CD"
     GDP_PER_CAPITA_USD = "NY.GDP.PCAP.CD"
     POPULATION = "SP.POP.TOTL"
+
+    # Неравенство
     GINI_INDEX = "SI.POV.GINI"
+
+    # Инфляция: без неё сравнение ВВП по годам бессмысленно, а номинальный
+    # порог нисаба плывёт вместе с ценами.
+    INFLATION_CPI = "FP.CPI.TOTL.ZG"
+
+    # Базовая линия долговой экономики. Симулятору беспроцентной модели ставки
+    # нужны именно для сравнения: без них утверждение «Джини получился такой-то»
+    # не с чем сопоставить (CALIBRATION.md, раздел 6).
+    LENDING_RATE = "FR.INR.LEND"
+    REAL_INTEREST_RATE = "FR.INR.RINR"
+
+    # Торговля — питание для macro/trade.py
+    TRADE_PERCENT_OF_GDP = "NE.TRD.GNFS.ZS"
+
+    @property
+    def unit(self) -> Unit:
+        """Единица измерения показателя."""
+        return _UNITS[self]
+
+
+_UNITS: dict[Indicator, Unit] = {
+    # Оба показателя ВВП World Bank пересчитывает в текущие доллары — валюта
+    # зашита в сам код показателя. У рядов в местной валюте коды другие
+    # (`NY.GDP.MKTP.CN`), и смешивать их с этими нельзя.
+    Indicator.GDP_CURRENT_USD: Unit.MONEY_USD,
+    Indicator.GDP_PER_CAPITA_USD: Unit.MONEY_USD,
+    Indicator.POPULATION: Unit.COUNT,
+    # Джини у World Bank публикуется по шкале 0–100, а не 0–1.
+    Indicator.GINI_INDEX: Unit.INDEX,
+    Indicator.INFLATION_CPI: Unit.PERCENT,
+    Indicator.LENDING_RATE: Unit.PERCENT,
+    Indicator.REAL_INTEREST_RATE: Unit.PERCENT,
+    Indicator.TRADE_PERCENT_OF_GDP: Unit.PERCENT,
+}
 
 
 @dataclass(frozen=True)
