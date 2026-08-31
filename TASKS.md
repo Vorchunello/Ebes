@@ -25,7 +25,7 @@
 - [ ] [T008] `data/fetchers/world_bank.py`: ВВП, население, показатели неравенства
 - [ ] [T009] `data/fetchers/alpha_vantage.py`: рыночные ряды по ключу `ALPHA_VANTAGE_KEY`
 - [x] [T010] `data/fetchers/gold_api.py`: цена золота для расчёта нисаба, выбор провайдера зафиксировать в ADR (T037)
-- [ ] [T011] `data/cache.py`: SQLite-кэш ответов по пути `CACHE_DB_PATH`
+- [x] [T011] `data/cache.py`: SQLite-кэш ответов по пути `CACHE_DB_PATH`
 - [ ] [T012] `data/storage.py`: сохранение результатов симуляции в parquet в `RESULTS_PATH`
 
 ## Agents
