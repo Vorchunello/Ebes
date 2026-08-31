@@ -1,20 +1,24 @@
 """
-Тесты базового фетчера (T007).
+Тесты фетчеров: базового (T007) и цены металла (T010).
 
-Сети здесь нет: транспорт и пауза подставляются заглушками, поэтому повторы
-проверяются мгновенно и детерминированно. Тесты конкретных фетчеров
-(World Bank, Alpha Vantage, цена металла) появятся тут же и будут использовать
-`responses` — они относятся к T032 и пока не написаны.
+Сети здесь нет ни в одном тесте. Транспорт и пауза подставляются заглушками,
+поэтому повторы проверяются мгновенно и детерминированно, а разбор ответа —
+на записанных образцах. `responses` при таком устройстве не понадобился.
 
 Отдельно проверяется, что ключ API не попадает ни в ключ кэша, ни в текст
 ошибки: утечка секрета в лог или в базу — это SEC-05.
+
+Фетчеры World Bank (T008) и Alpha Vantage (T009) ещё не написаны — их тесты
+появятся здесь же и закроют остаток T032.
 """
 
 import json
+from decimal import Decimal
 
 import pytest
 import requests
 
+from core.zakat import EXAMPLE_GOLD_NISAB, NisabMetal, nisab_threshold
 from data.fetchers.base import (
     NO_RETRY,
     BaseFetcher,
@@ -25,6 +29,15 @@ from data.fetchers.base import (
     RequestsTransport,
     RetryPolicy,
     TransportError,
+)
+from data.fetchers.gold_api import (
+    TROY_OUNCE_GRAMS,
+    MetalPrice,
+    MetalsApiFetcher,
+    MissingApiKey,
+    SuspiciousPriceError,
+    check_price_direction,
+    per_gram,
 )
 
 
@@ -350,3 +363,254 @@ def test_default_transport_is_requests():
 def test_retry_policy_rejects_nonsense(kwargs):
     with pytest.raises(ValueError):
         RetryPolicy(**kwargs)
+
+
+# ===========================================================================
+# Цена металла (T010)
+# ===========================================================================
+
+# Котировки подобраны так, чтобы цена за грамм получалась круглой:
+# 3110.34768 / 31.1034768 = 100 ровно.
+GOLD_OUNCE = "3110.34768"
+SILVER_OUNCE = "31.1034768"
+
+
+def metals_payload(symbol="XAU", price=GOLD_OUNCE, base="USD", date="2026-08-31"):
+    return {"success": True, "base": base, "date": date, "rates": {symbol: price}}
+
+
+def gold_fetcher(*outcomes, **kwargs):
+    transport = FakeTransport(*outcomes) if outcomes else FakeTransport()
+    kwargs.setdefault("sleep", RecordingSleep())
+    return MetalsApiFetcher(api_key="ключ", transport=transport, **kwargs)
+
+
+def response_of(payload):
+    return RawResponse(200, json.dumps(payload))
+
+
+# ---------------------------------------------------------------------------
+# Пересчёт в граммы
+# ---------------------------------------------------------------------------
+
+
+def test_troy_ounce_is_converted_to_grams():
+    """Металлы котируются за унцию, нисаб задан в граммах — пересчёт обязателен."""
+    assert per_gram(Decimal(GOLD_OUNCE)) == Decimal("100")
+    assert TROY_OUNCE_GRAMS == Decimal("31.1034768")
+
+
+def test_fetched_price_is_per_gram():
+    fetcher = gold_fetcher(response_of(metals_payload()))
+    price = fetcher.fetch_price(NisabMetal.GOLD)
+
+    assert price.price_per_gram == Decimal("100")
+    assert price.price_per_troy_ounce == Decimal(GOLD_OUNCE)
+    assert price.metal is NisabMetal.GOLD
+
+
+def test_price_carries_currency_and_date():
+    """
+    Валюта не теряется по дороге.
+
+    Порог нисаба в долларах, сопоставленный с имуществом в тенге, даёт
+    правдоподобное и полностью неверное число (ADR-002).
+    """
+    fetcher = gold_fetcher(response_of(metals_payload(base="EUR", date="2026-08-30")))
+    price = fetcher.fetch_price(NisabMetal.GOLD)
+
+    assert price.currency == "EUR"
+    assert price.as_of == "2026-08-30"
+    assert price.source == "metals-api"
+
+
+def test_silver_is_fetched_by_its_own_symbol():
+    fetcher = gold_fetcher(response_of(metals_payload(symbol="XAG", price=SILVER_OUNCE)))
+    price = fetcher.fetch_price(NisabMetal.SILVER)
+
+    assert price.price_per_gram == Decimal("1")
+    assert fetcher.transport.calls[0]["params"]["symbols"] == "XAG"
+
+
+def test_price_feeds_the_nisab_threshold():
+    """
+    Смычка слоёв: фетчер добыл, ядро посчитало.
+
+    Ядро в сеть не ходит — цена приходит ему аргументом (граница 1↔2).
+    """
+    fetcher = gold_fetcher(response_of(metals_payload()))
+    price = fetcher.fetch_price(NisabMetal.GOLD)
+
+    assert nisab_threshold(EXAMPLE_GOLD_NISAB, price.price_per_gram) == Decimal("8500.0")
+
+
+# ---------------------------------------------------------------------------
+# Без ключа
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("key", [None, "", "   "])
+def test_fetcher_refuses_to_exist_without_a_key(key):
+    """
+    Нет ключа — нет фетчера.
+
+    Зашитая или «последняя известная» цена выглядела бы работающим кодом
+    и делала бы неверным каждый расчёт закята (ADR-002).
+    """
+    with pytest.raises(MissingApiKey, match="METALS_API_KEY"):
+        MetalsApiFetcher(api_key=key)
+
+
+def test_error_without_key_points_at_the_manual_path():
+    """Пользователь без ключа не заблокирован: цену можно передать руками."""
+    with pytest.raises(MissingApiKey, match="metal_price_per_gram"):
+        MetalsApiFetcher(api_key=None)
+
+
+# ---------------------------------------------------------------------------
+# Секрет источника
+# ---------------------------------------------------------------------------
+
+
+def test_metals_api_key_is_sent_but_not_cached():
+    cache = FakeCache()
+    fetcher = MetalsApiFetcher(
+        api_key="настоящий-ключ",
+        transport=FakeTransport(response_of(metals_payload())),
+        cache=cache,
+        sleep=RecordingSleep(),
+    )
+    fetcher.fetch_price(NisabMetal.GOLD)
+
+    assert fetcher.transport.calls[0]["params"]["access_key"] == "настоящий-ключ"
+    assert all("настоящий-ключ" not in key for key, _ in cache.writes)
+
+
+def test_metals_api_key_is_redacted_in_errors():
+    fetcher = MetalsApiFetcher(
+        api_key="настоящий-ключ",
+        transport=FakeTransport(RawResponse(401, "нет доступа")),
+        sleep=RecordingSleep(),
+    )
+    with pytest.raises(HTTPStatusError) as caught:
+        fetcher.fetch_price(NisabMetal.GOLD)
+    assert "настоящий-ключ" not in str(caught.value)
+
+
+# ---------------------------------------------------------------------------
+# Разбор ответа
+# ---------------------------------------------------------------------------
+
+
+def test_source_error_becomes_parse_error():
+    payload = {"success": False, "error": {"code": 101, "info": "неверный ключ"}}
+    fetcher = gold_fetcher(response_of(payload))
+    with pytest.raises(ParseError, match="источник вернул ошибку"):
+        fetcher.fetch_price(NisabMetal.GOLD)
+
+
+def test_missing_rates_is_a_parse_error():
+    fetcher = gold_fetcher(response_of({"success": True, "base": "USD"}))
+    with pytest.raises(ParseError, match="rates"):
+        fetcher.fetch_price(NisabMetal.GOLD)
+
+
+def test_missing_symbol_is_a_parse_error():
+    fetcher = gold_fetcher(response_of(metals_payload(symbol="XAG", price=SILVER_OUNCE)))
+    with pytest.raises(ParseError, match="XAU"):
+        fetcher.fetch_price(NisabMetal.GOLD)
+
+
+@pytest.mark.parametrize("value", ["не число", None, "0", "-5"])
+def test_unusable_quote_is_a_parse_error(value):
+    fetcher = gold_fetcher(response_of(metals_payload(price=value)))
+    with pytest.raises(ParseError):
+        fetcher.fetch_price(NisabMetal.GOLD)
+
+
+def test_float_quote_does_not_pick_up_binary_error():
+    """Число из JSON приходит float — до Decimal его ведём через str."""
+    fetcher = gold_fetcher(response_of(metals_payload(price=3110.34768)))
+    price = fetcher.fetch_price(NisabMetal.GOLD)
+    assert price.price_per_troy_ounce == Decimal("3110.34768")
+
+
+def test_metal_must_be_a_nisab_metal():
+    fetcher = gold_fetcher()
+    with pytest.raises(TypeError, match="NisabMetal"):
+        fetcher.fetch_price("gold")
+
+
+# ---------------------------------------------------------------------------
+# Направление котировки
+# ---------------------------------------------------------------------------
+
+
+def make_price(metal, per_gram_value, currency="USD"):
+    return MetalPrice(
+        metal=metal,
+        currency=currency,
+        price_per_gram=Decimal(per_gram_value),
+        price_per_troy_ounce=Decimal(per_gram_value) * TROY_OUNCE_GRAMS,
+        source="тест",
+        as_of=None,
+    )
+
+
+def test_normal_prices_pass_the_direction_check():
+    check_price_direction(
+        make_price(NisabMetal.GOLD, "100"),
+        make_price(NisabMetal.SILVER, "1"),
+    )
+
+
+def test_inverted_quote_is_caught_by_the_ratio():
+    """
+    Перевёрнутую котировку ловим отношением, а не диапазоном.
+
+    Курсовые API возвращают количество металла на единицу валюты, а не цену
+    металла. Число выходит положительное и внешне приличное — «разумный диапазон»
+    его не поймает, да и устареет. Отношение золота к серебру верно всегда.
+    """
+    with pytest.raises(SuspiciousPriceError, match="перевёрнута"):
+        check_price_direction(
+            make_price(NisabMetal.GOLD, "1"),
+            make_price(NisabMetal.SILVER, "100"),
+        )
+
+
+def test_direction_check_refuses_to_compare_across_currencies():
+    with pytest.raises(ValueError, match="разных валютах"):
+        check_price_direction(
+            make_price(NisabMetal.GOLD, "100", currency="USD"),
+            make_price(NisabMetal.SILVER, "1", currency="EUR"),
+        )
+
+
+def test_direction_check_wants_gold_and_silver_in_order():
+    with pytest.raises(ValueError, match="цена золота и цена серебра"):
+        check_price_direction(
+            make_price(NisabMetal.SILVER, "1"),
+            make_price(NisabMetal.GOLD, "100"),
+        )
+
+
+# ---------------------------------------------------------------------------
+# MetalPrice
+# ---------------------------------------------------------------------------
+
+
+def test_metal_price_requires_a_currency():
+    with pytest.raises(ValueError, match="currency"):
+        make_price(NisabMetal.GOLD, "100", currency="  ")
+
+
+def test_metal_price_rejects_non_positive_value():
+    with pytest.raises(ValueError, match="price_per_gram"):
+        make_price(NisabMetal.GOLD, "0")
+
+
+def test_metal_price_is_immutable():
+    price = make_price(NisabMetal.GOLD, "100")
+    with pytest.raises(Exception):
+        price.price_per_gram = Decimal("1")
