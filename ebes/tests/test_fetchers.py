@@ -39,6 +39,7 @@ from data.fetchers.gold_api import (
     check_price_direction,
     per_gram,
 )
+from data.fetchers.world_bank import Indicator, WorldBankFetcher
 
 
 class FakeTransport:
@@ -614,3 +615,287 @@ def test_metal_price_is_immutable():
     price = make_price(NisabMetal.GOLD, "100")
     with pytest.raises(Exception):
         price.price_per_gram = Decimal("1")
+
+
+# ===========================================================================
+# Макро-показатели World Bank (T008)
+# ===========================================================================
+
+
+def wb_row(year, value, country="KZ", name="Казахстан"):
+    return {
+        "indicator": {"id": "NY.GDP.MKTP.CD", "value": "GDP (current US$)"},
+        "country": {"id": country, "value": name},
+        "countryiso3code": "KAZ",
+        "date": str(year),
+        "value": value,
+        "unit": "",
+        "obs_status": "",
+        "decimal": 0,
+    }
+
+
+def wb_payload(rows, page=1, pages=1):
+    """Ответ World Bank: массив из метаданных и списка наблюдений."""
+    return [
+        {"page": page, "pages": pages, "per_page": 1000, "total": len(rows)},
+        rows,
+    ]
+
+
+def wb_fetcher(*payloads, **kwargs):
+    outcomes = [RawResponse(200, json.dumps(p)) for p in payloads]
+    kwargs.setdefault("sleep", RecordingSleep())
+    return WorldBankFetcher(transport=FakeTransport(*outcomes), **kwargs)
+
+
+def gdp_series(fetcher, **kwargs):
+    return fetcher.fetch_series(country="KZ", indicator=Indicator.GDP_CURRENT_USD, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Разбор ряда
+# ---------------------------------------------------------------------------
+
+
+def test_series_is_parsed_from_the_two_element_response():
+    fetcher = wb_fetcher(wb_payload([wb_row(2023, 261_421_000_000)]))
+    series = gdp_series(fetcher)
+
+    assert len(series.observations) == 1
+    observation = series.observations[0]
+    assert observation.year == 2023
+    assert observation.value == Decimal("261421000000")
+    assert observation.country == "KZ"
+    assert observation.country_name == "Казахстан"
+    assert observation.indicator is Indicator.GDP_CURRENT_USD
+
+
+def test_observations_are_ordered_by_year():
+    """Источник отдаёт свежие годы первыми — ряд разворачиваем по возрастанию."""
+    fetcher = wb_fetcher(wb_payload([wb_row(2023, 3), wb_row(2022, 2), wb_row(2021, 1)]))
+    series = gdp_series(fetcher)
+    assert [item.year for item in series.observations] == [2021, 2022, 2023]
+
+
+def test_no_api_key_is_needed():
+    """World Bank отдаёт данные без регистрации — отказывать не в чем (ср. ADR-002)."""
+    assert WorldBankFetcher.secret_params == frozenset()
+    WorldBankFetcher()
+
+
+def test_url_and_params_are_built_from_country_and_indicator():
+    fetcher = wb_fetcher(wb_payload([]))
+    gdp_series(fetcher)
+    call = fetcher.transport.calls[0]
+
+    assert call["url"].endswith("/country/KZ/indicator/NY.GDP.MKTP.CD")
+    assert call["params"]["format"] == "json"
+
+
+def test_year_range_becomes_a_date_parameter():
+    fetcher = wb_fetcher(wb_payload([]))
+    gdp_series(fetcher, years=(2000, 2020))
+    assert fetcher.transport.calls[0]["params"]["date"] == "2000:2020"
+
+
+def test_reversed_year_range_is_rejected():
+    fetcher = wb_fetcher(wb_payload([]))
+    with pytest.raises(ValueError, match="years"):
+        gdp_series(fetcher, years=(2020, 2000))
+
+
+# ---------------------------------------------------------------------------
+# Пропущенные наблюдения
+# ---------------------------------------------------------------------------
+
+
+def test_missing_value_stays_none_and_never_becomes_zero():
+    """
+    Отсутствие наблюдения — это не ноль.
+
+    Страна без данных о ВВП не является страной с нулевым ВВП. Подстановка нуля
+    тихо испортила бы любое среднее, сумму и коэффициент, посчитанные по ряду.
+    """
+    fetcher = wb_fetcher(wb_payload([wb_row(2022, None), wb_row(2023, 100)]))
+    series = gdp_series(fetcher)
+
+    assert series.value_for(2022) is None
+    assert series.value_for(2022) != Decimal("0")
+    assert series.value_for(2023) == Decimal("100")
+
+
+def test_latest_skips_trailing_gaps():
+    """
+    Последнее наблюдение — то, у которого есть величина.
+
+    Свежие годы часто приходят пустыми, и «последняя строка ряда» оказалась бы
+    пропуском, а не самым свежим значением.
+    """
+    fetcher = wb_fetcher(
+        wb_payload([wb_row(2021, 50), wb_row(2022, 100), wb_row(2023, None)])
+    )
+    series = gdp_series(fetcher)
+
+    latest = series.latest()
+    assert latest.year == 2022
+    assert latest.value == Decimal("100")
+
+
+def test_latest_is_none_when_nothing_was_observed():
+    fetcher = wb_fetcher(wb_payload([wb_row(2022, None), wb_row(2023, None)]))
+    assert gdp_series(fetcher).latest() is None
+
+
+def test_gaps_are_visible_before_anything_is_computed():
+    fetcher = wb_fetcher(
+        wb_payload([wb_row(2021, 1), wb_row(2022, None), wb_row(2023, None)])
+    )
+    series = gdp_series(fetcher)
+
+    assert series.missing_years() == (2022, 2023)
+    assert [item.year for item in series.observed()] == [2021]
+
+
+def test_empty_selection_is_not_an_error():
+    """Страна или показатель без данных: список наблюдений приходит пустым."""
+    fetcher = wb_fetcher([{"page": 1, "pages": 1, "per_page": 1000, "total": 0}, None])
+    series = gdp_series(fetcher)
+    assert series.observations == ()
+    assert series.latest() is None
+
+
+# ---------------------------------------------------------------------------
+# Постраничная выдача
+# ---------------------------------------------------------------------------
+
+
+def test_all_pages_are_collected():
+    """
+    Обрыв ряда на середине был бы незаметен.
+
+    API по умолчанию отдаёт 50 записей и молча отбрасывает остальное, поэтому
+    продолжение дочитывается по метаданным.
+    """
+    fetcher = wb_fetcher(
+        wb_payload([wb_row(2023, 3)], page=1, pages=2),
+        wb_payload([wb_row(2022, 2)], page=2, pages=2),
+    )
+    series = gdp_series(fetcher)
+
+    assert [item.year for item in series.observations] == [2022, 2023]
+    assert len(fetcher.transport.calls) == 2
+    assert fetcher.transport.calls[1]["params"]["page"] == 2
+
+
+def test_single_page_does_not_ask_for_more():
+    fetcher = wb_fetcher(wb_payload([wb_row(2023, 1)], page=1, pages=1))
+    gdp_series(fetcher)
+    assert len(fetcher.transport.calls) == 1
+
+
+def test_endless_pagination_is_stopped():
+    """Предохранитель на случай, если источник вернёт неверные метаданные."""
+    payloads = [wb_payload([wb_row(2000 + i, i)], page=i + 1, pages=99) for i in range(3)]
+    fetcher = wb_fetcher(*payloads, max_pages=3)
+    with pytest.raises(ParseError, match="не закончилась"):
+        gdp_series(fetcher)
+
+
+# ---------------------------------------------------------------------------
+# Ошибка со статусом 200
+# ---------------------------------------------------------------------------
+
+
+def test_error_inside_a_successful_response_is_caught():
+    """
+    Неверный код показателя World Bank возвращает статусом 200.
+
+    Проверка статуса в `base.py` такое не видит — ошибку ловит разбор содержимого.
+    """
+    payload = [
+        {
+            "message": [
+                {"id": "120", "key": "Invalid value", "value": "Параметр не подходит"}
+            ]
+        }
+    ]
+    fetcher = wb_fetcher(payload)
+    with pytest.raises(ParseError, match="в успешном ответе"):
+        gdp_series(fetcher)
+
+
+# ---------------------------------------------------------------------------
+# Порченый ответ
+# ---------------------------------------------------------------------------
+
+
+def test_object_instead_of_array_is_a_parse_error():
+    fetcher = wb_fetcher({"page": 1})
+    with pytest.raises(ParseError, match="массив"):
+        gdp_series(fetcher)
+
+
+def test_single_element_response_is_a_parse_error():
+    fetcher = wb_fetcher([{"page": 1, "pages": 1, "total": 0}])
+    with pytest.raises(ParseError, match="ожидались метаданные"):
+        gdp_series(fetcher)
+
+
+def test_row_without_country_is_a_parse_error():
+    row = wb_row(2023, 1)
+    del row["country"]
+    fetcher = wb_fetcher(wb_payload([row]))
+    with pytest.raises(ParseError, match="country"):
+        gdp_series(fetcher)
+
+
+@pytest.mark.parametrize("year", ["2023Q1", "позапрошлый", None])
+def test_unparseable_year_is_a_parse_error(year):
+    """Квартальные ряды модуль не описывает и молча их не проглотит."""
+    fetcher = wb_fetcher(wb_payload([wb_row(2023, 1) | {"date": year}]))
+    with pytest.raises(ParseError, match="год наблюдения"):
+        gdp_series(fetcher)
+
+
+@pytest.mark.parametrize("value", ["не число", "NaN", "Infinity"])
+def test_unusable_value_is_a_parse_error(value):
+    fetcher = wb_fetcher(wb_payload([wb_row(2023, value)]))
+    with pytest.raises(ParseError):
+        gdp_series(fetcher)
+
+
+def test_float_value_does_not_pick_up_binary_error():
+    fetcher = wb_fetcher(wb_payload([wb_row(2023, 261421000000.5)]))
+    assert gdp_series(fetcher).value_for(2023) == Decimal("261421000000.5")
+
+
+# ---------------------------------------------------------------------------
+# Настройка
+# ---------------------------------------------------------------------------
+
+
+def test_indicator_must_be_an_indicator():
+    fetcher = wb_fetcher(wb_payload([]))
+    with pytest.raises(TypeError, match="Indicator"):
+        fetcher.fetch_series(country="KZ", indicator="NY.GDP.MKTP.CD")
+
+
+def test_country_is_required():
+    fetcher = wb_fetcher(wb_payload([]))
+    with pytest.raises(ValueError, match="country"):
+        fetcher.fetch_series(country="  ", indicator=Indicator.GDP_CURRENT_USD)
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"base_url": " "}, {"per_page": 0}, {"max_pages": 0}]
+)
+def test_fetcher_rejects_nonsense_settings(kwargs):
+    with pytest.raises(ValueError):
+        WorldBankFetcher(**kwargs)
+
+
+def test_indicators_cover_what_the_project_needs():
+    assert Indicator.GDP_CURRENT_USD.value == "NY.GDP.MKTP.CD"
+    assert Indicator.POPULATION.value == "SP.POP.TOTL"
+    assert Indicator.GINI_INDEX.value == "SI.POV.GINI"

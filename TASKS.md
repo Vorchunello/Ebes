@@ -22,7 +22,7 @@
 - [ ] [T046] Сверить форму ответа metals-api с живым сервисом: в ADR-002 она принята непроверенной
 
 - [x] [T007] `data/fetchers/base.py`: базовый фетчер — таймауты, ретраи, единый формат ошибок, подключение кэша
-- [ ] [T008] `data/fetchers/world_bank.py`: ВВП, население, показатели неравенства
+- [x] [T008] `data/fetchers/world_bank.py`: ВВП, население, показатели неравенства
 - [ ] [T009] `data/fetchers/alpha_vantage.py`: рыночные ряды по ключу `ALPHA_VANTAGE_KEY`
 - [x] [T010] `data/fetchers/gold_api.py`: цена золота для расчёта нисаба, выбор провайдера зафиксировать в ADR (T037)
 - [x] [T011] `data/cache.py`: SQLite-кэш ответов по пути `CACHE_DB_PATH`
